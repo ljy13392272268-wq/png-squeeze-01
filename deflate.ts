@@ -197,48 +197,129 @@ export interface Budget {
   steps: number;
 }
 
-export function findMatches(data: Uint8Array, maxChain: number, niceLength: number, budget?: Budget): MatchTable {
+/** How far the matcher searches, per image. */
+export interface MatchOptions {
+  /** Candidates walked per position when it searches. */
+  chain: number;
+  /** Carry the match instead of searching the next `len - 1` positions once a match this long is
+   *  found; 0 never carries. Screenshots repeat whole rows, so most positions of a long match hold
+   *  nothing a fresh walk would find, and carrying them is where the wall time goes. */
+  skipMin: number;
+  /** Candidates walked per carried position, to keep the near-distance alternatives. */
+  skipChain: number;
+}
+
+/**
+ * The matches of `data`: at every position the first few (len, dist) points that improve on each
+ * other, in increasing length order, with the longest kept in the last slot.
+ *
+ * The chain is a 16-bit distance delta per position: every node of a 32 KB window lives in 64 KB,
+ * half of what absolute 32-bit positions take, so the walk touches less memory. Every position is
+ * still inserted into the chain, so a carried position stays a candidate for later positions.
+ */
+export function findMatches(data: Uint8Array, opts: MatchOptions, budget?: Budget): MatchTable {
   const n = data.length;
-  const chain = budget !== undefined && budget.steps <= 0 ? 16 : maxChain;
+  const cold = budget !== undefined && budget.steps <= 0;
+  let chain = cold ? 16 : opts.chain;
+  let skipChain = cold ? 0 : opts.skipChain;
+  let skipMin = cold ? 0 : opts.skipMin;
+  const cap = budget === undefined ? Infinity : budget.steps;
   let spent = 0;
   const front = new Uint32Array(n * 4);
   const count = new Uint8Array(n);
   const head = new Int32Array(HASH_SIZE).fill(-1);
-  const prev = new Int32Array(n).fill(-1);
+  const prevD = new Uint16Array(n);
   const view = new DataView(data.buffer, data.byteOffset, data.length);
   const word32 = (at: number): number => view.getUint32(at);
   const mul1 = 0x9e3779b1;
   const mul2 = 0x85ebca77;
   const mul3 = 0xc2b2ae3d;
-  const hashBytes = 3;
-  for (let i = 0; i + hashBytes <= n; i++) {
-    let hh = Math.imul(data[i] * 3 + 1, mul1) ^ Math.imul(data[i + 1] * 5 + 2, mul2) ^ Math.imul(data[i + 2] * 7 + 3, mul3);
-    if (hashBytes === 4) hh = Math.imul(hh ^ (data[i + 3] + 1), 0x27d4eb2f);
+  let skipFrom = -1;
+  let skipTo = -1;
+
+  for (let i = 0; i + MIN_MATCH <= n; i++) {
+    if (spent > cap) {
+      // Out of budget: from here on this image is matched cheaply but legitimately, so a harder
+      // set costs bytes and never the wall clock.
+      chain = 16;
+      skipChain = 0;
+      skipMin = 0;
+    }
+    const hh = Math.imul(data[i] * 3 + 1, mul1) ^ Math.imul(data[i + 1] * 5 + 2, mul2) ^ Math.imul(data[i + 2] * 7 + 3, mul3);
     const h = hh >>> (32 - HASH_BITS);
-    let p = head[h];
-    let bestLen = MIN_MATCH - 1;
+    const p = head[h];
+    const base = i * 4;
     const worst = Math.min(MAX_MATCH, n - i);
     let k = 0;
-    let steps = 0;
-    while (p >= 0 && i - p <= WINDOW && steps < chain) {
-      steps++;
-      spent++;
-      if (bestLen < MIN_MATCH || (data[p + bestLen] === data[i + bestLen] && data[p + bestLen - 2] === data[i + bestLen - 2])) {
-        let len = 0;
-        while (len + 4 <= worst && word32(p + len) === word32(i + len)) len += 4;
-        while (len < worst && data[p + len] === data[i + len]) len++;
-        if (len > bestLen) {
-          bestLen = len;
-          const d = i - p;
-          front[i * 4 + (k < 4 ? k : 3)] = (len << 16) | d;
-          if (k < 4) k++;
-          if (bestLen >= niceLength || bestLen >= worst) break;
+    let bestLen = MIN_MATCH - 1;
+    let cur = p;
+
+    if (i > skipTo) {
+      let steps = 0;
+      while (cur >= 0 && i - cur <= WINDOW && steps < chain) {
+        steps++;
+        spent++;
+        if (bestLen < MIN_MATCH || (data[cur + bestLen] === data[i + bestLen] && data[cur + bestLen - 2] === data[i + bestLen - 2])) {
+          let len = 0;
+          while (len + 4 <= worst && word32(cur + len) === word32(i + len)) len += 4;
+          while (len < worst && data[cur + len] === data[i + len]) len++;
+          if (len > bestLen) {
+            bestLen = len;
+            front[base + (k < 4 ? k : 3)] = (len << 16) | (i - cur);
+            if (k < 4) k++;
+            if (bestLen >= worst) break;
+          }
         }
+        const pd = prevD[cur];
+        if (pd === 0) break;
+        cur -= pd;
       }
-      p = prev[p];
+      if (skipMin > 0 && bestLen >= skipMin) {
+        skipFrom = i;
+        skipTo = i + bestLen - 1;
+        if (skipTo > n - 1) skipTo = n - 1;
+      }
+    } else {
+      // Carried: the match found at skipFrom, one byte shorter per step, keeps its distances (a
+      // match of length L at distance d at i is one of length L-1 at d at i+1), then a short walk
+      // for the nearer alternatives such a match cannot describe.
+      const drop = i - skipFrom;
+      const kb = count[skipFrom];
+      const b0 = skipFrom * 4;
+      for (let r = 0; r < kb; r++) {
+        const w = front[b0 + r];
+        const l = (w >>> 16) - drop;
+        if (l < MIN_MATCH) break;
+        const slot = k < 4 ? k : 3;
+        front[base + slot] = (l << 16) | (w & 0xffff);
+        if (k < 4) k++;
+        if (l > bestLen) bestLen = l;
+      }
+      let steps = 0;
+      // A carried match that already reaches as far as this position can go leaves nothing to find:
+      // the front only records longer matches, and none can be longer.
+      while (bestLen < worst && cur >= 0 && i - cur <= WINDOW && steps < skipChain) {
+        steps++;
+        spent++;
+        if (bestLen < MIN_MATCH || (data[cur + bestLen] === data[i + bestLen] && data[cur + bestLen - 2] === data[i + bestLen - 2])) {
+          let len = 0;
+          while (len + 4 <= worst && word32(cur + len) === word32(i + len)) len += 4;
+          while (len < worst && data[cur + len] === data[i + len]) len++;
+          if (len > bestLen) {
+            bestLen = len;
+            front[base + (k < 4 ? k : 3)] = (len << 16) | (i - cur);
+            if (k < 4) k++;
+            if (bestLen >= worst) break;
+          }
+        }
+        const pd = prevD[cur];
+        if (pd === 0) break;
+        cur -= pd;
+      }
     }
+    if (k > 4) k = 4;
     count[i] = k;
-    prev[i] = head[h];
+    prevD[i] = p < 0 || i - p > 65535 ? 0 : i - p;
     head[h] = i;
   }
   if (budget !== undefined) budget.steps -= spent;
@@ -283,6 +364,17 @@ export function optimalParse(data: Uint8Array, table: MatchTable, costs: Costs, 
   cost.fill(0x7fffffff);
   cost[0] = 0;
   const { front, count } = table;
+  // The two tables the inner loop reads most, flattened to one load each: a length symbol's whole
+  // price, and a distance's symbol price. Rebuilt per pass, which is 33 k writes next to millions
+  // of reads.
+  const lenCost = new Int32Array(29);
+  const symEndTab = new Int32Array(29);
+  for (let s = 0; s < 29; s++) {
+    lenCost[s] = costs.len[s] + LEN_EXTRA[s] * FIXED;
+    symEndTab[s] = s === 28 ? MAX_MATCH : LEN_BASE[s + 1] - 1;
+  }
+  const distCost = new Int32Array(WINDOW + 1);
+  for (let d = 1; d <= WINDOW; d++) distCost[d] = costs.dist[DIST_SYM[d]];
   for (let i = 0; i < n; i++) {
     const base = cost[i];
     if (base === 0x7fffffff) continue;
@@ -299,13 +391,13 @@ export function optimalParse(data: Uint8Array, table: MatchTable, costs: Costs, 
       const word = front[i * 4 + r];
       const len = word >>> 16;
       const d = word & 0xffff;
-      const dCost = costs.dist[DIST_SYM[d]];
+      const dCost = distCost[d];
       let l = from;
       let s = LEN_SYM[l];
       while (l <= len) {
-        const symEnd = s === 28 ? MAX_MATCH : LEN_BASE[s + 1] - 1;
+        const symEnd = symEndTab[s];
         const useLen = symEnd < len ? symEnd : len;
-        const c = base + costs.len[s] + dCost + LEN_EXTRA[s] * FIXED;
+        const c = base + lenCost[s] + dCost;
         const j = i + useLen;
         if (c < cost[j]) {
           cost[j] = c;
@@ -401,8 +493,24 @@ export function recordsOf(parse: Parse, data: Uint8Array): Records {
   return { sym, extra, dist, count };
 }
 
-/** Writes one dynamic block over records [from, to) of `r`. */
-function writeBlock(w: Writer, r: Records, from: number, to: number, final: boolean): void {
+/** One dynamic block's Huffman plan: the codes it needs and the exact number of bits it costs. */
+interface BlockPlan {
+  litLen: Uint8Array;
+  distLen: Uint8Array;
+  litCode: Uint16Array;
+  distCode: Uint16Array;
+  clLen: Uint8Array;
+  clCode: Uint16Array;
+  litCodes: number;
+  distCodes: number;
+  clCodes: number;
+  rleSym: number[];
+  rleExtra: number[];
+  bits: number;
+}
+
+/** The plan of one dynamic block over records [from, to) of `r`, with the bits it would take. */
+function planBlock(r: Records, from: number, to: number): BlockPlan {
   const litFreq = new Uint32Array(286);
   const distFreq = new Uint32Array(30);
   for (let i = from; i < to; i++) {
@@ -474,56 +582,95 @@ function writeBlock(w: Writer, r: Records, from: number, to: number, final: bool
   let clCodes = 19;
   while (clCodes > 4 && clLen[CL_ORDER[clCodes - 1]] === 0) clCodes--;
 
-  w.bits(final ? 1 : 0, 1);
-  w.bits(2, 2);
-  w.bits(litCodes - 257, 5);
-  w.bits(distCodes - 1, 5);
-  w.bits(clCodes - 4, 4);
-  for (let i = 0; i < clCodes; i++) w.bits(clLen[CL_ORDER[i]], 3);
+  let bits = 3 + 5 + 5 + 4 + 3 * clCodes;
   for (let i = 0; i < rleSym.length; i++) {
     const s = rleSym[i];
-    w.bits(clCode[s], clLen[s]);
-    if (s === 16) w.bits(rleExtra[i], 2);
-    else if (s === 17) w.bits(rleExtra[i], 3);
-    else if (s === 18) w.bits(rleExtra[i], 7);
+    bits += clLen[s];
+    if (s === 16) bits += 2;
+    else if (s === 17) bits += 3;
+    else if (s === 18) bits += 7;
+  }
+  for (let i = from; i < to; i++) {
+    const v = r.sym[i];
+    bits += litLen[v];
+    if (v >= 256) {
+      const ls = v - 257;
+      bits += LEN_EXTRA[ls];
+      const ds = DIST_SYM[r.dist[i]];
+      bits += distLen[ds] + DIST_EXTRA[ds];
+    }
+  }
+  bits += litLen[256];
+  return { litLen, distLen, litCode, distCode, clLen, clCode, litCodes, distCodes, clCodes, rleSym, rleExtra, bits };
+}
+
+/** Writes one dynamic block over records [from, to) of `r`, using `p`'s plan. */
+function emitBlock(w: Writer, r: Records, from: number, to: number, final: boolean, p: BlockPlan): void {
+  w.bits(final ? 1 : 0, 1);
+  w.bits(2, 2);
+  w.bits(p.litCodes - 257, 5);
+  w.bits(p.distCodes - 1, 5);
+  w.bits(p.clCodes - 4, 4);
+  for (let i = 0; i < p.clCodes; i++) w.bits(p.clLen[CL_ORDER[i]], 3);
+  for (let i = 0; i < p.rleSym.length; i++) {
+    const s = p.rleSym[i];
+    w.bits(p.clCode[s], p.clLen[s]);
+    if (s === 16) w.bits(p.rleExtra[i], 2);
+    else if (s === 17) w.bits(p.rleExtra[i], 3);
+    else if (s === 18) w.bits(p.rleExtra[i], 7);
   }
   for (let i = from; i < to; i++) {
     const v = r.sym[i];
     if (v < 256) {
-      w.bits(litCode[v], litLen[v]);
+      w.bits(p.litCode[v], p.litLen[v]);
     } else {
       const ls = v - 257;
-      w.bits(litCode[v], litLen[v]);
+      w.bits(p.litCode[v], p.litLen[v]);
       const le = LEN_EXTRA[ls];
       if (le > 0) w.bits(r.extra[i], le);
       const d = r.dist[i];
       const ds = DIST_SYM[d];
-      w.bits(distCode[ds], distLen[ds]);
+      w.bits(p.distCode[ds], p.distLen[ds]);
       const de = DIST_EXTRA[ds];
       if (de > 0) w.bits(d - DIST_BASE[ds], de);
     }
   }
-  w.bits(litCode[256], litLen[256]);
+  w.bits(p.litCode[256], p.litLen[256]);
 }
 
-/** The records of a parse encoded in blocks of at most `per` steps, kept only if smaller than `best`. */
-function encodeWith(w: Writer, r: Records, per: number): Uint8Array {
-  const w2 = new Writer(Math.max(1024, r.count >> 1));
-  w2.bytes(Uint8Array.of(0x78, 0xda));
+/**
+ * The records encoded in blocks of at most `per` steps. Every granularity is first priced by the
+ * exact bits its blocks need and only the cheapest is written out, so trying several costs a few
+ * passes over the records rather than a full emission each.
+ */
+function encodeWith(r: Records, per: number): Uint8Array {
+  const w = new Writer(Math.max(1024, r.count >> 1));
+  w.bytes(Uint8Array.of(0x78, 0xda));
   const nblocks = per >= r.count ? 1 : Math.ceil(r.count / per);
   for (let b = 0; b < nblocks; b++) {
     const from = b * per;
     const to = Math.min(r.count, from + per);
-    writeBlock(w2, r, from, to, b === nblocks - 1);
+    emitBlock(w, r, from, to, b === nblocks - 1, planBlock(r, from, to));
   }
-  w2.align();
-  return w2.finish();
+  w.align();
+  return w.finish();
 }
 
-/** A zlib stream of `data` by this encoder's optimal parse and dynamic blocks. */
-export function deflateZlib(data: Uint8Array, maxChain: number, niceLength: number, iterations = 2, blocks: number[] = [1 << 30, 1 << 16, 1 << 14, 1 << 13], budget?: Budget): Uint8Array {
+/** The exact bits the records take in blocks of at most `per` steps. */
+function bitsWith(r: Records, per: number): number {
+  const nblocks = per >= r.count ? 1 : Math.ceil(r.count / per);
+  let bits = 0;
+  for (let b = 0; b < nblocks; b++) {
+    const from = b * per;
+    const to = Math.min(r.count, from + per);
+    bits += planBlock(r, from, to).bits;
+  }
+  return bits;
+}
+
+/** The parse and the blocks for an already-built match table: a zlib stream of `data`. */
+export function deflateWithMatches(data: Uint8Array, table: MatchTable, iterations = 2, blocks: number[] = [1 << 30, 1 << 16, 1 << 14, 1 << 13]): Uint8Array {
   const n = data.length;
-  const table = findMatches(data, maxChain, niceLength, budget);
   const cost = new Int32Array(n + 1);
   const lenAt = new Uint16Array(n + 1);
   const distAt = new Uint16Array(n + 1);
@@ -531,15 +678,24 @@ export function deflateZlib(data: Uint8Array, maxChain: number, niceLength: numb
   optimalParse(data, table, defaultCosts(data), cost, lenAt, distAt);
   for (let it = 1; it < iterations; it++) optimalParse(data, table, costsFromParse(parse, data), cost, lenAt, distAt);
   const r = recordsOf(parse, data);
-  let best: Uint8Array | null = null;
+  let bestPer = blocks[0];
+  let bestBits = Infinity;
   for (const per of blocks) {
-    const out = encodeWith(null as unknown as Writer, r, per);
-    if (best === null || out.length < best.length) best = out;
+    const bits = bitsWith(r, per);
+    if (bits < bestBits) {
+      bestBits = bits;
+      bestPer = per;
+    }
   }
-  const stream = best as Uint8Array;
+  const stream = encodeWith(r, bestPer);
   const out = new Uint8Array(stream.length + 4);
   out.set(stream);
   const ad = adler32(data);
   out.set(Uint8Array.of((ad >>> 24) & 0xff, (ad >>> 16) & 0xff, (ad >>> 8) & 0xff, ad & 0xff), stream.length);
   return out;
+}
+
+/** A zlib stream of `data` by this encoder's optimal parse and dynamic blocks. */
+export function deflateZlib(data: Uint8Array, opts: MatchOptions, iterations = 2, blocks: number[] = [1 << 30, 1 << 16, 1 << 14, 1 << 13], budget?: Budget): Uint8Array {
+  return deflateWithMatches(data, findMatches(data, opts, budget), iterations, blocks);
 }
