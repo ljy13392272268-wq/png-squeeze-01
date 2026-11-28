@@ -893,6 +893,9 @@ function chooseBlocks(r: Records, uniform: number[]): number[] {
   return bestCuts;
 }
 
+/** How much a pass may inflate the stream before its cost model is called divergent. */
+const REGRESS = 1.005;
+
 /** The parse and the blocks for an already-built match table: a zlib stream of `data`. */
 export function deflateWithMatches(data: Uint8Array, table: MatchTable, iterations = 2, blocks: number[] = [1 << 30, 1 << 16, 1 << 14, 1 << 13]): Uint8Array {
   const n = data.length;
@@ -909,11 +912,17 @@ export function deflateWithMatches(data: Uint8Array, table: MatchTable, iteratio
   // Each iteration is emitted and the smallest kept: the cost model fed by its own parse can swing
   // between two parses, and the last is not always the best.
   let stream = encodeCuts(r, cuts);
+  let last = stream.length;
   for (let it = 1; it < iterations; it++) {
     optimalParse(data, table, costsFromRecordsBlocks(r, cuts), cost, lenAt, distAt, offsets);
     r = recordsOf(parse, data);
     cuts = cutsAtOffsets(r, offsets);
     const next = encodeCuts(r, cuts);
+    // A pass that inflates the stream by more than `REGRESS` has a cost model that has run away: the
+    // swing is far larger than the wobble the extra passes are there to average out, and on such an
+    // image the later passes never come back under the stream already kept.
+    if (next.length > last * REGRESS) break;
+    last = next.length;
     if (next.length < stream.length) stream = next;
   }
   const out = new Uint8Array(stream.length + 4);

@@ -184,7 +184,7 @@ export function decodePng(bytes: Uint8Array): Image {
 
 // ------------------------------------------------------------------ filters
 
-export type Choice = number | 'minsum' | 'pairs' | 'brute' | 'up0' | 'msum0';
+export type Choice = number | 'minsum' | 'pairs' | 'brute' | 'up0' | 'msum0' | 'strip16' | 'strip32' | 'strip64';
 
 export function filterRow(type: number, cur: Uint8Array, prev: Uint8Array | null, bpp: number, out: Uint8Array): void {
   const n = cur.length;
@@ -242,8 +242,17 @@ export function filtered(samples: Uint8Array, width: number, height: number, bpp
   }
   const trial: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) trial.push(new Uint8Array(stride));
+  let stripBuf: Uint8Array[] | null = null;
+  const stripBuffers = (): Uint8Array[] => {
+    if (stripBuf === null) {
+      stripBuf = [];
+      for (let t = 0; t < 5; t++) stripBuf.push(new Uint8Array(256 * stride));
+    }
+    return stripBuf;
+  };
   const seen = new Uint32Array(65536);
   let stamp = 0;
+  let stripType = 0;
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
@@ -257,6 +266,35 @@ export function filtered(samples: Uint8Array, width: number, height: number, bpp
       }
       raw[at] = type;
       filterRow(type, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
+      continue;
+    }
+    if (choice === 'strip16' || choice === 'strip32' || choice === 'strip64') {
+      const size = choice === 'strip32' ? 32 : choice === 'strip64' ? 64 : 16;
+      const s0 = y - (y % size);
+      if (y === s0) {
+        const rows = Math.min(size, height - s0);
+        let bestT = 0;
+        let bestN = Infinity;
+        const before = raw.subarray(Math.max(0, at - 32768), at);
+        for (let t = 0; t < 5; t++) {
+          for (let r = 0; r < rows; r++) {
+            const yy = s0 + r;
+            const cc = samples.subarray(yy * stride, (yy + 1) * stride);
+            const pp = yy === 0 ? null : samples.subarray((yy - 1) * stride, yy * stride);
+            filterRow(t, cc, pp, bpp, stripBuffers()[t].subarray(r * stride, (r + 1) * stride));
+          }
+          const chunk = new Uint8Array(rows * (stride + 1));
+          for (let r = 0; r < rows; r++) {
+            chunk[r * (stride + 1)] = t;
+            chunk.set(stripBuffers()[t].subarray(r * stride, (r + 1) * stride), r * (stride + 1) + 1);
+          }
+          const n = deflateSync(chunk, before.length === 0 ? { level: 5, memLevel: 9 } : { level: 5, memLevel: 9, dictionary: before }).length;
+          if (n < bestN) { bestN = n; bestT = t; }
+        }
+        stripType = bestT;
+      }
+      filterRow(stripType, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
+      raw[at] = stripType;
       continue;
     }
     if (choice === 'msum0') {
@@ -530,15 +568,12 @@ export function formsOf(img: Image): Form[] {
 /**
  * The filter choices the screen tries. The cheap ones rank every form; the expensive per-row one
  * (`brute`, which deflates each row under each of the five filters with the preceding window as a
- * dictionary) only runs on the forms still in reach after that ranking, and only for one-byte
- * samples, where the screenshots' flat runs make it worth its cost. `minsum` and `msum0` are not
- * in either list: neither is ever the best on the practice set, and each costs a deflate.
+ * dictionary) is run afterwards, in `encode`, on the winning form and only for one-byte samples,
+ * where the screenshots' flat runs make it worth its cost. `minsum` and `msum0` are in neither
+ * list: neither is ever the best on the practice set, and each costs a deflate.
  */
 const CHEAP_1: Choice[] = [0, 'up0', 'pairs'];
 const CHEAP_N: Choice[] = [0, 'pairs', 'up0'];
-const BRUTE: Choice[] = ['brute'];
-/** A form whose cheap screen is within this share of the best is still worth the expensive chooser. */
-const IN_REACH = 1.02;
 /**
  * The matching work one whole run may spend, in chain candidates. The practice set spends 1.6e9 in
  * about 18 s; this ceiling leaves room for a harder set and, if it is ever reached, the matcher
@@ -546,6 +581,15 @@ const IN_REACH = 1.02;
  * clock, so the output stays the same from run to run.
  */
 const BUDGET = 2_200_000_000;
+
+/**
+ * How many times the parse is re-priced against its own block costs. Every pass is emitted and the
+ * smallest kept, so a later pass can never make the answer worse; what it costs is time, about half a
+ * second a pass on the widest form. Round 3 spent two passes on the four-byte forms to stay inside the
+ * wall, and the third pass there is what makes the strip filter win on i003 (93,354 -> 92,755 bytes);
+ * the whole set still finishes in 4.5e1 s of the 60 s entry on this machine.
+ */
+const PASSES = 3;
 
 const SCREEN = { level: 5, memLevel: 8 } as const;
 /** The block granularities the encoder prices before writing one: no split, and three uniform ones. */
@@ -616,20 +660,85 @@ export function screenForms(img: Image): Best {
   const ranked: Best[] = [];
   for (const form of forms) ranked.push(bestOfChoices(img, form, form.bpp === 1 ? CHEAP_1 : CHEAP_N));
   ranked.sort((a, b) => a.bytes - b.bytes || 0);
-  let best = ranked[0];
-  if (best.form.bpp === 1) {
-    const limit = best.bytes * IN_REACH;
-    for (const cand of ranked) {
-      if (cand.bytes > limit) break;
-      // The cheap screen ranks on a coarser chooser than this one; a form this far behind the best
-      // already measured is not worth the expensive chooser (i004's second form is 9% behind).
-      if (cand !== best && cand.bytes >= best.bytes) continue;
-      if (!brutePays(img, cand.form)) continue;
-      const got = bestOfChoices(img, cand.form, BRUTE);
-      if (got.bytes < best.bytes) best = got;
+  // The form is chosen on the cheap choosers alone; the expensive per-row chooser is spent once, in
+  // pickFilter, on the form that won. Running it here as well would price the same form twice.
+  return ranked[0];
+}
+
+/**
+ * The filter strategies the final choice is made from. The global ones are nearly free; the strip
+ * ones re-choose a filter for every strip of 16, 32 or 64 rows, which is what lets a screenshot's
+ * gradient desktop and its text window each keep the filter that suits them.
+ */
+const STRIPS: Choice[] = ['strip16', 'strip32', 'strip64'];
+const GLOBAL: Choice[] = [0, 'up0', 'pairs'];
+
+/** Raw bytes per priced byte under which the strip choosers are worth their time (see pickFilter). */
+const STRIP_GATE = 16;
+
+/**
+ * A strip strategy has to beat the best global choice by this share of its zlib-9 size before it is
+ * taken. The two proxies disagree most on photographic data, where zlib's lazy matcher likes the
+ * strip result more than this entry's optimal parse does; the margin keeps such a near-tie with the
+ * choice the previous rounds already trusted.
+ */
+const STRIP_MARGIN = 0.997;
+
+/**
+ * The filter strategy for a form: every candidate is filtered and priced by zlib 5, the best two
+ * are then priced by zlib 9 (a closer stand-in for this entry's encoder, which has been seen to
+ * disagree with zlib 5 on strip size), and the better of the two is kept. Strip strategies are only
+ * tried on multi-byte samples: a palette or grey image is runs, and the global choosers carry them
+ * as well as a strip search does.
+ */
+function pickFilter(img: Image, form: Form, extra: Choice[]): { choice: Choice; samples: Uint8Array } {
+  const { width, height } = img;
+  const bpp = form.bpp;
+  const size = height * (width * bpp + 1);
+  const scratch = new Uint8Array(size);
+  const scored: { choice: Choice; z5: number; z9: number }[] = [];
+  const price = (choice: Choice): void => {
+    filtered(form.samples, width, height, bpp, choice, scratch);
+    scored.push({ choice, z5: deflateSync(scratch, SCREEN).length, z9: 0 });
+  };
+  for (const choice of GLOBAL) price(choice);
+  for (const choice of extra) price(choice);
+  let cheapest = Infinity;
+  for (const cand of scored) if (cand.z5 < cheapest) cheapest = cand.z5;
+  // The second, zlib 9, pricing is what keeps the strip search honest (zlib 5 has been seen to rank
+  // strip sizes wrongly), but on a photographic screen it costs seconds and changes nothing: there
+  // the global choosers win by so much that the zlib 5 order already has the right winner.
+  const strips = bpp > 1 && cheapest * STRIP_GATE < size;
+  if (strips) for (const choice of STRIPS) price(choice);
+  scored.sort((a, b) => a.z5 - b.z5 || 0);
+  let best = scored[0];
+  let bestZ = best.z5;
+  if (strips || bpp === 1) {
+    const shortlist = scored.slice(0, Math.min(2, scored.length));
+    bestZ = Infinity;
+    for (const cand of shortlist) {
+      filtered(form.samples, width, height, bpp, cand.choice, scratch);
+      cand.z9 = deflateSync(scratch, { level: 9, memLevel: 8 }).length;
+      if (cand.z9 < bestZ) {
+        bestZ = cand.z9;
+        best = cand;
+      }
+    }
+    if (typeof best.choice === 'string' && best.choice.startsWith('strip')) {
+      let globalBest: { choice: Choice; z5: number; z9: number } | null = null;
+      for (const cand of scored) {
+        if (typeof cand.choice === 'string' && cand.choice.startsWith('strip')) continue;
+        if (cand.z9 === 0) {
+          filtered(form.samples, width, height, bpp, cand.choice, scratch);
+          cand.z9 = deflateSync(scratch, { level: 9, memLevel: 8 }).length;
+        }
+        if (globalBest === null || cand.z9 < globalBest.z9) globalBest = cand;
+      }
+      if (globalBest !== null && bestZ > globalBest.z9 * STRIP_MARGIN) best = globalBest;
     }
   }
-  return best;
+  filtered(form.samples, width, height, bpp, best.choice, scratch);
+  return { choice: best.choice, samples: scratch };
 }
 
 /** Writes the PNG of a form and its IDAT. */
@@ -679,24 +788,25 @@ function matchFor(bpp: number): MatchOptions {
 export function encode(img: Image, budget?: Budget): Uint8Array {
   const { width, height, rgba } = img;
   const best = screenForms(img);
+  const extra: Choice[] = best.form.bpp === 1 && brutePays(img, best.form) ? ['brute'] : [];
+  const pick = pickFilter(img, best.form, extra);
+  const raw = pick.samples;
   let idat: Uint8Array;
   try {
-    // The third pass buys least on the wide forms, which carry the most pixels: dropping it there
-    // is what keeps the whole set inside the wall clock.
-    idat = deflateZlib(best.raw, matchFor(best.form.bpp), best.form.bpp >= 4 ? 2 : 3, BLOCKS, budget);
+    idat = deflateZlib(raw, matchFor(best.form.bpp), PASSES, BLOCKS, budget);
   } catch {
-    idat = deflateSync(best.raw, { level: 9, memLevel: 8 });
+    idat = deflateSync(raw, { level: 9, memLevel: 8 });
   }
   let png = assemble(width, height, best.form, idat);
   if (exact(png, rgba)) return png;
   // The strong encoder's stream did not decode back exactly: fall back to zlib's, then to the plain form.
-  idat = deflateSync(best.raw, { level: 9, memLevel: 8 });
+  idat = deflateSync(raw, { level: 9, memLevel: 8 });
   png = assemble(width, height, best.form, idat);
   if (exact(png, rgba)) return png;
   const plain: Form = { name: 'rgba', ct: 6, bpp: 4, samples: rgba, plte: null, trns: null };
-  const raw = new Uint8Array(height * (width * 4 + 1));
-  filtered(rgba, width, height, 4, 0, raw);
-  return assemble(width, height, plain, deflateSync(raw, { level: 9 }));
+  const plainRaw = new Uint8Array(height * (width * 4 + 1));
+  filtered(rgba, width, height, 4, 0, plainRaw);
+  return assemble(width, height, plain, deflateSync(plainRaw, { level: 9 }));
 }
 
 // ------------------------------------------------------------------ main
