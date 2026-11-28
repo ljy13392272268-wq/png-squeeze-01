@@ -535,7 +535,7 @@ export function formsOf(img: Image): Form[] {
  * in either list: neither is ever the best on the practice set, and each costs a deflate.
  */
 const CHEAP_1: Choice[] = [0, 'up0', 'pairs'];
-const CHEAP_N: Choice[] = [0, 1, 2, 4, 'pairs', 'up0'];
+const CHEAP_N: Choice[] = [0, 'pairs', 'up0'];
 const BRUTE: Choice[] = ['brute'];
 /** A form whose cheap screen is within this share of the best is still worth the expensive chooser. */
 const IN_REACH = 1.02;
@@ -547,9 +547,9 @@ const IN_REACH = 1.02;
  */
 const BUDGET = 2_200_000_000;
 
-const SCREEN = { level: 6, memLevel: 8 } as const;
+const SCREEN = { level: 5, memLevel: 8 } as const;
 /** The block granularities the encoder prices before writing one: no split, and three uniform ones. */
-const BLOCKS = [1 << 30, 1 << 16, 1 << 14, 1 << 13];
+const BLOCKS = [1 << 30, 1 << 18, 1 << 16, 1 << 15, 1 << 14, 1 << 13, 1 << 12, 1 << 11];
 
 export interface Best {
   form: Form;
@@ -578,6 +578,35 @@ function bestOfChoices(img: Image, form: Form, choices: Choice[]): Best {
 }
 
 /**
+ * Whether the per-row brute chooser is worth its cost on this form: three strips of 64 rows are
+ * filtered both ways and deflated, and brute has to win by a clear margin there. On flat colours
+ * and on up-filtered greys it never does (the runs carry the choice), and skipping it saves most
+ * of the screen's time; on a noisy grey like i004 it wins by 3% and is run for the whole image.
+ */
+function brutePays(img: Image, form: Form): boolean {
+  const { width, height } = img;
+  const stride = width * form.bpp;
+  const rows = 64;
+  let cheap = 0;
+  let brute = 0;
+  for (let s = 0; s < 3; s++) {
+    const y0 = s === 0 ? 0 : s === 1 ? (height - rows) >> 1 : height - rows;
+    const part = form.samples.subarray(y0 * stride, (y0 + rows) * stride);
+    const out = new Uint8Array(rows * (stride + 1));
+    let least = Infinity;
+    for (const choice of CHEAP_1) {
+      filtered(part, width, rows, form.bpp, choice, out);
+      const n = deflateSync(out, SCREEN).length;
+      if (n < least) least = n;
+    }
+    filtered(part, width, rows, form.bpp, 'brute', out);
+    cheap += least;
+    brute += deflateSync(out, SCREEN).length;
+  }
+  return brute < cheap * 0.995;
+}
+
+/**
  * The form and filter whose PNG is smallest under a quick zlib pass, and the raw data of that
  * choice. Two stages: every form is ranked on the cheap choosers, then the expensive one is spent
  * only where the ranking still leaves a form in reach.
@@ -592,6 +621,10 @@ export function screenForms(img: Image): Best {
     const limit = best.bytes * IN_REACH;
     for (const cand of ranked) {
       if (cand.bytes > limit) break;
+      // The cheap screen ranks on a coarser chooser than this one; a form this far behind the best
+      // already measured is not worth the expensive chooser (i004's second form is 9% behind).
+      if (cand !== best && cand.bytes >= best.bytes) continue;
+      if (!brutePays(img, cand.form)) continue;
       const got = bestOfChoices(img, cand.form, BRUTE);
       if (got.bytes < best.bytes) best = got;
     }
@@ -648,7 +681,9 @@ export function encode(img: Image, budget?: Budget): Uint8Array {
   const best = screenForms(img);
   let idat: Uint8Array;
   try {
-    idat = deflateZlib(best.raw, matchFor(best.form.bpp), 2, BLOCKS, budget);
+    // The third pass buys least on the wide forms, which carry the most pixels: dropping it there
+    // is what keeps the whole set inside the wall clock.
+    idat = deflateZlib(best.raw, matchFor(best.form.bpp), best.form.bpp >= 4 ? 2 : 3, BLOCKS, budget);
   } catch {
     idat = deflateSync(best.raw, { level: 9, memLevel: 8 });
   }
