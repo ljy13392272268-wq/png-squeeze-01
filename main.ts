@@ -12,7 +12,7 @@ import { deflateSync, inflateSync } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateZlib } from './deflate.ts';
-import type { Budget } from './deflate.ts';
+import type { Budget, MatchOptions } from './deflate.ts';
 
 // ------------------------------------------------------------------ PNG bytes
 
@@ -527,10 +527,29 @@ export function formsOf(img: Image): Form[] {
 
 // ------------------------------------------------------------------ encode
 
-const CHOICES_1: Choice[] = [0, 1, 2, 4, 'minsum', 'pairs', 'brute', 'up0', 'msum0'];
-const CHOICES_N: Choice[] = [0, 1, 2, 4, 'minsum', 'pairs', 'up0', 'msum0'];
+/**
+ * The filter choices the screen tries. The cheap ones rank every form; the expensive per-row one
+ * (`brute`, which deflates each row under each of the five filters with the preceding window as a
+ * dictionary) only runs on the forms still in reach after that ranking, and only for one-byte
+ * samples, where the screenshots' flat runs make it worth its cost. `minsum` and `msum0` are not
+ * in either list: neither is ever the best on the practice set, and each costs a deflate.
+ */
+const CHEAP_1: Choice[] = [0, 'up0', 'pairs'];
+const CHEAP_N: Choice[] = [0, 1, 2, 4, 'pairs', 'up0'];
+const BRUTE: Choice[] = ['brute'];
+/** A form whose cheap screen is within this share of the best is still worth the expensive chooser. */
+const IN_REACH = 1.02;
+/**
+ * The matching work one whole run may spend, in chain candidates. The practice set spends 1.6e9 in
+ * about 18 s; this ceiling leaves room for a harder set and, if it is ever reached, the matcher
+ * falls back to 16 candidates a position so the run still ends well inside 60 s. A count, not a
+ * clock, so the output stays the same from run to run.
+ */
+const BUDGET = 2_200_000_000;
 
 const SCREEN = { level: 6, memLevel: 8 } as const;
+/** The block granularities the encoder prices before writing one: no split, and three uniform ones. */
+const BLOCKS = [1 << 30, 1 << 16, 1 << 14, 1 << 13];
 
 export interface Best {
   form: Form;
@@ -539,28 +558,45 @@ export interface Best {
   bytes: number;
 }
 
-/** The form and filter whose PNG is smallest under a quick zlib pass, and the raw data of that choice. */
-export function screenForms(img: Image): Best {
+/** The best filter `choices` gives `form`, its raw data and the PNG size it would take. */
+function bestOfChoices(img: Image, form: Form, choices: Choice[]): Best {
   const { width, height } = img;
-  const forms = formsOf(img);
+  const size = height * (width * form.bpp + 1);
+  const scratch = new Uint8Array(size);
   let best: Best | null = null;
-  let scratch: Uint8Array | null = null;
-  for (const form of forms) {
-    const size = height * (width * form.bpp + 1);
-    if (scratch === null || scratch.length !== size) scratch = new Uint8Array(size);
-    const choices = form.bpp === 1 ? CHOICES_1 : CHOICES_N;
-    for (const choice of choices) {
-      filtered(form.samples, width, height, form.bpp, choice, scratch);
-      const idat = deflateSync(scratch, SCREEN).length;
-      const bytes = fileBytes(idat, form.plte === null ? 0 : form.plte.length, form.trns === null ? 0 : form.trns.length);
-      if (best === null || bytes < best.bytes) {
-        const raw = new Uint8Array(size);
-        raw.set(scratch);
-        best = { form, choice, raw, bytes };
-      }
+  for (const choice of choices) {
+    filtered(form.samples, width, height, form.bpp, choice, scratch);
+    const idat = deflateSync(scratch, SCREEN).length;
+    const bytes = fileBytes(idat, form.plte === null ? 0 : form.plte.length, form.trns === null ? 0 : form.trns.length);
+    if (best === null || bytes < best.bytes) {
+      const raw = new Uint8Array(size);
+      raw.set(scratch);
+      best = { form, choice, raw, bytes };
     }
   }
   return best as Best;
+}
+
+/**
+ * The form and filter whose PNG is smallest under a quick zlib pass, and the raw data of that
+ * choice. Two stages: every form is ranked on the cheap choosers, then the expensive one is spent
+ * only where the ranking still leaves a form in reach.
+ */
+export function screenForms(img: Image): Best {
+  const forms = formsOf(img);
+  const ranked: Best[] = [];
+  for (const form of forms) ranked.push(bestOfChoices(img, form, form.bpp === 1 ? CHEAP_1 : CHEAP_N));
+  ranked.sort((a, b) => a.bytes - b.bytes || 0);
+  let best = ranked[0];
+  if (best.form.bpp === 1) {
+    const limit = best.bytes * IN_REACH;
+    for (const cand of ranked) {
+      if (cand.bytes > limit) break;
+      const got = bestOfChoices(img, cand.form, BRUTE);
+      if (got.bytes < best.bytes) best = got;
+    }
+  }
+  return best;
 }
 
 /** Writes the PNG of a form and its IDAT. */
@@ -588,24 +624,31 @@ export function exact(png: Uint8Array, want: Uint8Array): boolean {
 }
 
 /**
- * How hard the deflate works on this image, by the bytes each sample feeds it. A deeper chain pays where a
- * byte is worth more than the search it costs: the palette and grey forms (bpp 1) get the deep one, the
- * four-byte forms the shallowest. Fixed by bpp only, so the work is the same on every run.
+ * How hard the deflate works on this image, by the bytes each sample feeds it. One-byte samples (a
+ * palette or grey) are the cheapest per position and gain the most from a deep chain, so they get
+ * 1536 candidates; three-byte samples cost the most per position and get 768; four-byte samples
+ * 1024. Once a match of `skipMin` bytes is found the next `len - 1` positions carry it instead of
+ * searching again, with a short 64-candidate walk for the nearer alternatives. Fixed by bpp only,
+ * so the work is the same on every run.
  */
-export const CHAIN: { [bpp: number]: number } = { 1: 768, 2: 512, 3: 512, 4: 512 };
+export const MATCH: { [bpp: number]: MatchOptions } = {
+  1: { chain: 1536, skipMin: 128, skipChain: 64 },
+  2: { chain: 1024, skipMin: 128, skipChain: 64 },
+  3: { chain: 768, skipMin: 128, skipChain: 64 },
+  4: { chain: 1024, skipMin: 128, skipChain: 64 },
+};
 
-function chainFor(bpp: number): number {
-  return CHAIN[bpp] ?? 512;
+function matchFor(bpp: number): MatchOptions {
+  return MATCH[bpp] ?? MATCH[4];
 }
 
 /** The smallest PNG this program writes for `img`, checked against the pixels it must hold. */
 export function encode(img: Image, budget?: Budget): Uint8Array {
   const { width, height, rgba } = img;
   const best = screenForms(img);
-  const chain = chainFor(best.form.bpp);
   let idat: Uint8Array;
   try {
-    idat = deflateZlib(best.raw, chain, 258, 2, undefined, budget);
+    idat = deflateZlib(best.raw, matchFor(best.form.bpp), 2, BLOCKS, budget);
   } catch {
     idat = deflateSync(best.raw, { level: 9, memLevel: 8 });
   }
@@ -627,7 +670,7 @@ export function main(): void {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   // One deterministic ceiling for the whole set: a heavier set than practice degrades in quality, never in wall time.
-  const budget: Budget = { steps: 6_000_000_000 };
+  const budget: Budget = { steps: BUDGET };
   for (const id of readdirSync(I).sort()) {
     const img = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
     const png = encode(img, budget);
